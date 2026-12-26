@@ -768,7 +768,7 @@ async function channel(code,onMessage,onStatus){
  const subtle=crypto.subtle;
  const hash=async s=>new Uint8Array(await subtle.digest('SHA-256',utf.encode(s+code)));
  const key=await subtle.importKey('raw',await hash('key/nardi/1/'),'AES-GCM',false,['encrypt','decrypt']);
- const topic='nardi/v3/'+Array.from((await hash('topic/nardi/1/')).slice(0,16),x=>x.toString(16).padStart(2,'0')).join('');
+ const topic='nardi/v4/'+Array.from((await hash('topic/nardi/1/')).slice(0,16),x=>x.toString(16).padStart(2,'0')).join('');
  const seen=new Set(),sender=uid();let stopped=false;
  async function incoming(b){
   if(b.length<28||b.length>12500||stopped)return;
@@ -798,9 +798,10 @@ function transition(room,id,action){
   return {...room,rev:rev+1,players:[...players,{id,name:nickname(action.name)}]};
  }
  if(action.rev!==rev||seat<0)return null;
- if(!game&&seat>0&&action.kind==='leave')return {...room,players:players.filter(x=>x.id!==id),rev:rev+1};
- if(!game&&seat===0&&action.kind==='remove'&&Number.isInteger(action.seat)&&action.seat>0&&players[action.seat])return {...room,players:players.filter((_,i)=>i!==action.seat),rev:rev+1};
- if(action.kind==='start'&&seat===0&&players.length===room.n&&(!game||game.winner>=0))return {...room,game:start(room,undefined,game),rev:rev+1};
+ const coordinator=room.admin||players[0].id;
+ if(!game&&id!==coordinator&&action.kind==='leave')return {...room,players:players.filter(x=>x.id!==id),rev:rev+1};
+ if(!game&&id===coordinator&&action.kind==='remove'&&Number.isInteger(action.seat)&&players[action.seat]&&action.seat!==seat)return {...room,players:players.filter((_,i)=>i!==action.seat),rev:rev+1};
+ if(action.kind==='start'&&players.length===room.n&&(!game||game.winner>=0))return {...room,game:start(room,undefined,game),rev:rev+1};
  if(!game)return null;
  const next=play(game,seat,action);
  if(next)return {...room,rev:rev+1,game:next};
@@ -812,6 +813,8 @@ function validRoom(r){
  const seat=p=>Number.isInteger(p)&&p>=0&&p<r.n;
  if(r.players.some(x=>!x||typeof x.id!=='string'||!/^[a-f0-9]{20}$/.test(x.id)||!x.name||x.name!==nickname(x.name)))return false;
  if(new Set(r.players.map(x=>x.id)).size!==r.players.length)return false;
+ if(r.admin!==undefined&&!r.players.some(p=>p.id===r.admin))return false;
+ if(r.stamp!==undefined&&(typeof r.stamp!=='string'||!/[01][a-f0-9]{20}$/.test(r.stamp)||r.stamp.length!==21))return false;
  if(r.game===null)return true;
  const g=r.game,N=size(r),COUNT=count(r);
  if(g?.n!==r.n||g?.variant!==r.variant||g.goal!==r.goal)return false;
@@ -902,6 +905,7 @@ function rules(){
  };
  show('rules',variants[v].name,`
  <p><b>${duel?'Игра вдвоём':'Авторский режим'} · ${bySize(n)} · по ${count(cfg)} ${plural(count(cfg))}</b></p>
+ <p>Если игрок потерял связь на 30 секунд, за него можно сделать один случайный допустимый ход кнопкой «Автоход». Решение об удвоении остаётся за игроком.</p>
  <p>Разведите два пальца или прокрутите колесо, чтобы приблизить доску. Двигайте её одним пальцем. Стрелка поворачивает доску, нажатие на проценты возвращает исходный вид.</p>
  <p>${custom?'Ходите по часовой стрелке. Старт отмечен треугольником, дом — шестью цветными полосками.':((local()?'Номера показаны для того, кто ходит.':'Номера показаны с вашей стороны.')+' Двигайтесь от 24 к 1. Дом — пункты 1–6. '+(short?'Белые и чёрные идут навстречу друг другу.':'Оба игрока идут против часовой стрелки.'))}</p>
  <p>${custom&&short?(v==='sprint'?'Три шашки на трёх соседних пунктах.':'По 15 шашек на четырёх пунктах своего сектора.'):text[v]}</p>
@@ -1102,22 +1106,30 @@ $('viewTools').innerHTML=ib('minus','minus','Отдалить','','smaller')+
  ib('plus','plus','Приблизить','','larger')+
  ib('rotate','rotate','Повернуть доску')+
  '<button id="scale" data-op="fit" title="Вернуть исходный вид" aria-label="Вернуть исходный вид">100%</button>';
-let mode='menu',room=null,me='',code='',name='',net=null,connected=false,hostAt=0,startedAt=0;
-let path=[],selected=-1,view,waiting=null,tickTimer,epoch=0,peers={},liveKey='',lastRoll='',bad='';
+let mode='menu',room=null,me='',code='',name='',net=null,connected=false,startedAt=0;
+let path=[],selected=-1,view,tickTimer,epoch=0,peers={},liveKey='',lastRoll='',bad='';
 let demo=start(pref(),0);
 const self=()=>room?.players.findIndex(x=>x.id===me)??-1;
-const host=()=>mode==='host',local=()=>mode==='local';
-const fresh=()=>connected&&(host()||Date.now()-hostAt<16000);
-const myTurn=()=>room?.game&&(local()||(fresh()&&actor(room.game)===self()))&&!waiting;
+// Each participant saves a replica. Only lobby membership needs a coordinator.
+// During play the seat with the turn commits the move directly to all peers.
+const LAG=10500,AWAY=30000;
+let syncUntil=0,joinedAt=0,lastBeat=0;
+const admin=r=>r?.admin||r?.players[0]?.id;
+const host=()=>!!room&&admin(room)===me,local=()=>mode==='local';
+const fresh=()=>connected&&Date.now()>=syncUntil;
+const myTurn=()=>room?.game&&(local()||(fresh()&&actor(room.game)===self()));
+const age=id=>id===me?0:Date.now()-(peers[id]||joinedAt);
+const online=id=>age(id)<LAG;
+const autoAllowed=()=>!local()&&fresh()&&room?.game&&room.game.winner<0&&!room.game.offer&&age(room.players[room.game.turn].id)>=AWAY;
 function storeGame(){
  if(mode==='menu')return;
- save('seat:'+code,JSON.stringify({code,me,mode,name,room:host()||local()?room:null}));
+ save('seat:'+code,JSON.stringify({code,me,mode,name,room}));
  save('last',code);
 }
 function resumeInfo(c=get('last')){try{let v=JSON.parse(get('seat:'+c));if(v?.room&&!v.room.n){Object.assign(v.room,config());if(v.room.game)Object.assign(v.room.game,config(),{bar:[[],[],[]]})}
  return v?.code===c&&v.me?v:null}catch{return null}}
 function change(next){
- const before=room;room=next;path=[];selected=-1;waiting=null;
+ const before=room;room=next;path=[];selected=-1;
  if(room.game&&(!before?.game||room.game.round!==before.game.round||room.game.roll.length!==before.game.roll.length)){
   if(room.game.roll.length)knock(4);else if(before?.game)knock();
  }
@@ -1125,65 +1137,126 @@ function change(next){
  storeGame();render();
 }
 function broadcast(){
- if(!host()||!room)return;
- net?.send({kind:'state',room,online:room.players.map((x,i)=>i===0||Date.now()-peers[x.id]<16000)});
+ if(!room||!fresh())return;
+ return net?.send({kind:'state',room,from:me});
+}
+function commit(next,kind='move'){
+ if(!next)return;
+ // A simultaneous manual turn wins over a replacement at the same revision.
+ change({...next,stamp:(kind==='auto'?'0':'1')+uid()});
+ return broadcast();
+}
+function compareRoom(a,b){
+ if(a.rev!==b.rev)return a.rev-b.rev;
+ if(!!a.game!==!!b.game)return a.game?1:-1;
+ const x=a.stamp||'',y=b.stamp||'';
+ return x===y?0:x>y?1:-1;
 }
 function receive(a){
- if(!a||typeof a!=='object')return;
- if(host()){
-  if(!['hello','move'].includes(a.kind)||!/^[a-f0-9]{20}$/.test(a.from))return;
-  let index=room.players.findIndex(x=>x.id===a.from);
-  if(index<0){
-   if(a.kind!=='hello')return;
-   let next=transition(room,a.from,{kind:'join',name:a.name});
-   if(!next){net.send({kind:'full',target:a.from});return}
-   peers[a.from]=Date.now();change(next);broadcast();return;
+ if(!a||typeof a!=='object'||typeof a.from!=='string'||!/^[a-f0-9]{20}$/.test(a.from)||a.from===me)return;
+ const known=room?.players.some(x=>x.id===a.from);
+ if(a.kind==='state'){
+  const r=a.room;
+  if(!validRoom(r)||!r.players.some(x=>x.id===a.from))return;
+  if(room&&(room.n!==r.n||room.variant!==r.variant||room.goal!==r.goal))return;
+  const order=room?compareRoom(r,room):1;
+  if(!r.players.some(x=>x.id===me)){
+   if(room&&!room.game&&known&&a.from===admin(r)&&order>0){leaveTable(true);toast('Место освобождено')}
+   return;
+  }
+  if(room?.game&&(!r.game||r.players.some((p,i)=>room.players[i].id!==p.id)))return;
+  peers[a.from]=Date.now();bad='';
+  if(order<0){if(fresh()&&room.stamp!==r.stamp)broadcast();return}
+  syncUntil=0;
+  if(order>0){
+   const first=!room;
+   for(const p of r.players)if(!room?.players.some(x=>x.id===p.id))peers[p.id]=Date.now();
+   change(r);if(first)hello();
+  }
+  else refresh();
+  return;
+ }
+ if(a.kind==='full'&&a.target===me&&!room){bad='За столом нет свободных мест';render();return}
+ if(!room)return;
+ if(a.kind==='hello'){
+  if(!known){
+   if(!fresh())return;
+   if(a.rev!==-1){if(host()&&a.ask&&room.rev>a.rev)broadcast();return}
+   if(!host()){
+    if(room.game&&firstLive()===me)net.send({kind:'full',from:me,target:a.from});
+    return;
+   }
+   const next=transition(room,a.from,{kind:'join',name:a.name});
+   if(!next){net.send({kind:'full',from:me,target:a.from});return}
+   peers[a.from]=Date.now();commit(next);return;
   }
   peers[a.from]=Date.now();
-  if(a.kind==='move'&&['end','roll','leave','double','take','pass'].includes(a.action?.kind)){
-   let next=transition(room,a.from,a.action);
-   if(next)change(next);
-   broadcast();
-  }else if(a.rev!==room.rev)broadcast();
- }else if(mode==='guest'){
-  if(a.kind==='full'&&a.target===me&&!room){bad='За столом нет свободных мест';render();return}
-  if(a.kind==='kick'&&a.target===me&&(!room||a.rev>=room.rev)){leaveTable(true);toast('Место освобождено');return}
-  if(a.kind!=='state'||!validRoom(a.room)||!Array.isArray(a.online))return;
-  if(!a.room.players.some(x=>x.id===me))return;
-  if(room&&room.rev>a.room.rev)return;
-  hostAt=Date.now();bad='';
-  a.room.players.forEach((v,i)=>peers[v.id]=a.online?.[i]?hostAt:0);
-  if(!room||a.room.rev>room.rev)change(a.room);else refresh();
+  if(fresh()&&(a.ask||compareRoom(room,a)>0))broadcast();
+  refresh();return;
  }
+ if(!known)return;
+ if(a.kind==='leave'&&host()&&!room.game&&fresh()){
+  commit(transition(room,a.from,{kind:'leave',rev:room.rev}));return;
+ }
+ if(a.kind==='auto'&&autoAllowed()&&a.rev===room.rev&&firstLive()===me)autoTurn();
 }
-function hello(){if(mode==='guest'&&!bad)net?.send({kind:'hello',from:me,name,rev:room?.rev??-1})}
+function hello(){
+ if(!bad)net?.send({kind:'hello',from:me,name,rev:room?.rev??-1,stamp:room?.stamp||'',game:!!room?.game,ask:!fresh()});
+}
+function firstLive(){return room.players.find(x=>x.id===me||Date.now()-peers[x.id]<LAG)?.id}
 function pulse(){
- if(host())broadcast();else if(waiting)net?.send(waiting);else hello();
+ const now=Date.now();
+ if(connected){
+  // Let a resumed tab ask for newer moves before using its saved snapshot.
+  if(lastBeat&&now-lastBeat>15000){syncUntil=now+3000;joinedAt=now;peers={}}
+  lastBeat=now;
+  if(room&&fresh()&&!room.game&&!online(admin(room))&&firstLive()===me){
+   commit({...room,admin:me,rev:room.rev+1});
+  }else if(room&&fresh()&&(host()||(!online(admin(room))&&firstLive()===me)))broadcast();
+  else hello();
+ }
  refresh();
 }
 function refresh(){
- let k=[connected,fresh(),bad,!room&&Date.now()-startedAt>11000,!connected&&Date.now()-startedAt>11000,room?.players.map(x=>Date.now()-peers[x.id]<16000).join()].join('/');
+ let k=[connected,fresh(),bad,!room&&Date.now()-startedAt>11000,!connected&&Date.now()-startedAt>11000,room?.players.map(x=>online(x.id)).join(),!!autoAllowed()].join('/');
  if(k!==liveKey){liveKey=k;render()}
+}
+function autoTurn(){
+ if(!autoAllowed())return;
+ if(firstLive()!==me)return net.send({kind:'auto',from:me,rev:room.rev});
+ let g=room.game,p=g.turn;
+ if(!g.roll.length)g=play(g,p,{kind:'roll'});
+ let t=trace(g,[]);
+ while(t.choices.length){
+  const move=t.choices[randomInt(t.choices.length)];
+  t=trace(g,[...t.moves,move]);
+ }
+ const next=play(g,p,{kind:'end',moves:t.moves});
+ if(next)commit({...room,game:next,rev:room.rev+1},'auto');
 }
 async function connect(settings){
  if(!crypto.subtle||typeof WebSocket==='undefined'){show('warn','Нет доступа','<p>Откройте скачанный файл в Chrome или Safari. Для сетевой игры нужны WebSocket и Web Crypto.</p>');return}
  dismiss();reset();let id=epoch;
- ({mode,me,code,name,room}=settings);startedAt=Date.now();save('nick',name);
+ ({mode,me,code,name,room}=settings);startedAt=joinedAt=Date.now();save('nick',name);
+ if(room&&room.rev>0)syncUntil=Date.now()+3000;
  if(host())storeGame();
  render();
  try{
   let link=await channel(code,a=>{if(epoch===id)receive(a)},v=>{
-   if(epoch!==id)return;connected=v;refresh();if(v)pulse()
+   if(epoch!==id)return;
+   if(!v&&connected){lastBeat=0;syncUntil=Infinity;peers={}}
+   if(v&&!connected&&syncUntil===Infinity){joinedAt=Date.now();syncUntil=joinedAt+3000}
+   connected=v;refresh();if(v)pulse()
   });
   if(epoch!==id){link.close();return}
   net=link;connected=net.up();pulse();let count=0;
-  tickTimer=setInterval(()=>{if(++count%3===0||waiting||!room)pulse();else refresh()},1500);
+  tickTimer=setInterval(()=>{if(++count%2===0||!room||!fresh())pulse();else refresh()},1500);
  }catch{bad='Не удалось подключиться';render()}
 }
 function reset(){
  clearView();demo=start(pref(),0);
  ++epoch;net?.close();net=null;clearInterval(tickTimer);connected=false;
- peers={};liveKey='';path=[];waiting=null;room=null;me=code=name=bad=lastRoll='';hostAt=0;selected=-1;mode='menu'
+ peers={};liveKey='';path=[];room=null;me=code=name=bad=lastRoll='';lastBeat=syncUntil=joinedAt=0;selected=-1;mode='menu'
 }
 function leaveTable(forget=false){
  if(forget){save('seat:'+code,null);if(get('last')===code)save('last',null)}
@@ -1194,15 +1267,13 @@ function restore(v){
  else connect(v);
 }
 function action(a){
- if(!room||waiting)return;
+ if(!room||(!local()&&!fresh()))return;
+ if(!local()&&!room.game&&a.kind==='start'&&room.players.some(x=>!online(x.id)))return;
  a.rev=room.rev;
- if(local()||host()){
-  let next=transition(room,local()&&a.kind!=='start'?room.players[actor(room.game)].id:me,a);
-  if(!next)return;
-  change(next);broadcast();
- }else if(fresh()){
-  waiting={kind:'move',from:me,action:a};net.send(waiting);render();
- }
+ const id=local()&&a.kind!=='start'?room.players[actor(room.game)].id:me;
+ const next=transition(room,id,a);
+ if(!next)return;
+ if(local())change(next);else commit(next);
 }
 function entry(join,c=''){
  if(!join){openSetup(false);return}
@@ -1217,24 +1288,24 @@ function entry(join,c=''){
   if(!validCode(c)){ $('warning').textContent='Проверьте код — в нём 20 символов';return}
   let prior=resumeInfo(c);
   if(prior&&prior.mode!=='local'&&prior.name===name){restore(prior);return}
-  if(prior?.mode==='host'){ $('warning').textContent='Этот браузер уже ведёт стол. Нажмите «Продолжить» в меню.';return }
+  if(prior?.room){ $('warning').textContent='В этом браузере уже занято место. Нажмите «Продолжить» в меню.';return }
   connect({mode:'guest',code:c,me:id,name,room:null})
  }
 }
 function lobby(){
  const late=Date.now()-startedAt>11000;
- let status=bad||(!connected?(late?'Нет связи с сетью. Переподключение…':'Подключение…'):!room||!fresh()?(late?'Проверьте код и вкладку создателя':'Ищем стол…'):'');
- let canStart=room&&room.players.length===room.n&&room.players.every((v,i)=>!i||Date.now()-peers[v.id]<16000);
+ let status=bad||(!connected?(late?'Нет связи с сетью. Переподключение…':'Подключение…'):!room||!fresh()?(late?'Проверьте код и связь с игроками':'Ищем стол…'):'');
+ let canStart=room&&room.players.length===room.n&&room.players.every(v=>online(v.id))&&fresh();
  let seats=times(room?.n||0,i=>{
   let v=room?.players[i];
   return '<div class="seat">'+chip(i)+'<span class="name">'+(v?esc(v.name):'Свободно')+'</span>'+
-  (v?.id===me?'<small>Вы</small>':v?(host()&&i>0?'<button data-op="remove'+i+'" title="Освободить место">'+(Date.now()-peers[v.id]<16000?'':'Нет связи ')+icon('close')+'</button>':(!i?'<small>Создатель</small>':'')):'')+'</div>';
+  (v?.id===me?'<small>Вы</small>':v?(host()&&i!==self()?'<button data-op="remove'+i+'" title="Освободить место">'+(online(v.id)?'':'Нет связи ')+icon('close')+'</button>':(v.id===admin(room)?'<small>Ведущий</small>':'')):'')+'</div>';
  });
  show('lobby',room?'Ваш стол':'Вход',`
  ${room?'<div class="roomTitle">'+variants[room.variant].name+(classic(room)?room.goal===1?' · 1 партия':' · до '+room.goal:' · авторские')+' · '+room.players.length+' из '+room.n+'</div><div class="seats '+(room.n>6?'many':'')+'">'+seats+'</div>':''}
  <span id="code">${groupCode(code)}</span>
  ${room?btn('copy','Скопировать код','copy','secondary'):''}
- ${host()?btn('start','Начать партию',null,'',!canStart||!connected):''}
+ ${room?btn('start','Начать партию',null,'',!canStart||!connected):''}
  <p class="faint" style="text-align:center;margin:18px 0 0">${status||(host()?'Отправьте друзьям файл игры и код стола.':'Ждём начала партии')}</p>`,'leave');
 }
 async function copyCode(){
@@ -1336,18 +1407,17 @@ function render(){
  if(g.winner!==-1){
   const suffix=match?' · '+g.result+' +'+g.award:'';
   note='<b class="banner">'+(match&&leader?'Матч выигран · ':'Победа · ')+current+suffix+'</b>';
-  content=(host()||local()?btn('start',match?(leader?'Новый матч':'Следующая партия'):'Ещё партия','dice'):quiet('leave','В меню','leave'));
+  content=(fresh()||local()?btn('start',match?(leader?'Новый матч':'Следующая партия'):'Ещё партия','dice'):quiet('leave','В меню','leave'));
  }else if(!local()&&!fresh()){
-  note=connected?'Ждём создателя стола…':'Восстанавливаем связь…';
+  note=connected?'Сверяем ходы…':'Восстанавливаем связь…';
   content=quiet('info','Код стола','info');
- }else if(waiting)note='Отправляем ход…';
- else if(g.offer){
+ }else if(g.offer){
   note=current+' предлагает ×'+g.cube*2+' · решает '+other;
   if(myTurn())content=btn('pass','Пас · −'+g.cube,null,'secondary')+btn('take','Принять ×'+g.cube*2,'check')
  }else if(!myTurn()){
   note='Ходит <b>'+current+'</b>';
-  if(Date.now()-peers[room.players[g.turn].id]>16000)note=current+' · нет связи';
-  content=quiet('info','Код стола','info');
+  if(!online(room.players[g.turn].id))note=current+' · нет связи';
+  content=autoAllowed()?btn('auto','Автоход','dice'):quiet('info','Код стола','info');
  }else if(!g.roll.length){
   note=(local()?current:'Ваш ход')+' · '+variants[g.variant].name;
   content=(canDouble(g)?btn('double','Удвоить',null,'secondary'):'')+btn('roll','Бросить кости','dice')
@@ -1359,7 +1429,7 @@ function render(){
   content=btn('undo','Назад','undo','secondary',!path.length&&selected<0)+
    (out.length>1?out.map(m=>btn('bear'+m.die,m.die,null,'bear')).join(''):out.length?btn('out','Вывести','home'):btn('end',!view.choices.length&&!path.length?'Пропустить':'Завершить ход','check','',!!view.choices.length));
  }
- if(match&&g.round===1&&g.roll.length&&!path.length&&!waiting&&(local()||fresh())){
+ if(match&&(local()||online(room.players[g.turn].id))&&g.round===1&&g.roll.length&&!path.length&&(local()||fresh())){
   note='Жребий '+g.roll[0]+' : '+g.roll[1]+' · ходит '+current;
  }
  if(match&&g.winner<0&&g.crawford&&g.goal>1&&!g.offer&&g.round>1&&!g.roll.length)note+=' · Кроуфорд';
@@ -1371,7 +1441,7 @@ async function handle(op){
  if(/^bear[1-6]$/.test(op)){clickPoint(size(room.game),Number(op[4]));return}
  if(/^remove[0-9]+$/.test(op)){
   let seat=Number(op.slice(6)),id=room?.players[seat]?.id;
-  if(id&&host()&&seat>0&&!room.game){action({kind:'remove',seat});net.send({kind:'kick',target:id,rev:room.rev})}return;
+  if(id&&host()&&id!==me&&!room.game)action({kind:'remove',seat});return;
  }
  switch(op){
  case 'create':entry(false);break;
@@ -1392,16 +1462,17 @@ async function handle(op){
  case 'audio':sound=!sound;save('mute',sound?'0':'1');activate();knock();render();break;
  case 'leave':
   if(mode==='guest'&&!room){leaveTable(!!bad);break}
-  if(!room?.game&&mode==='guest'){
-   if(connected){await net.send({kind:'move',from:me,action:{kind:'leave',rev:room.rev}})}
+  if(!room?.game&&!host()){
+   if(connected){await net.send({kind:'leave',from:me,rev:room.rev})}
    leaveTable(true);break;
   }
   if(room?.game?.winner>=0){leaveTable();break}
-  show('exit','Выйти в меню?',`<p>${host()?'Пока вы в меню, друзья не смогут ходить. ':''}Вернуться можно кнопкой «Продолжить» в этом браузере.</p>${btn('exit','Выйти')}${btn('close','Остаться',null,'secondary')}`);break;
+  show('exit','Выйти в меню?',`<p>${room?.game&&!local()?'Через 30 секунд без связи друзья смогут сделать автоход за вас. ':''}Вернуться можно кнопкой «Продолжить» в этом браузере.</p>${btn('exit','Выйти')}${btn('close','Остаться',null,'secondary')}`);break;
  case 'exit':leaveTable();break;
  case 'info':show('info','Ваш стол','<span id="code">'+groupCode(code)+'</span>'+btn('copy','Скопировать код','copy')+'<p class="faint">После разрыва связи откройте тот же файл в этом браузере и нажмите «Продолжить».</p>');break;
  case 'copy':await copyCode();break;
  case 'close':if(panel==='setup')demo=start(pref(),0);dismiss();render();break;
+ case 'auto':autoTurn();break;
  case 'start':action({kind:'start'});break;
  case 'roll':action({kind:'roll'});break;
  case 'end':action({kind:'end',moves:path.slice()});break;
